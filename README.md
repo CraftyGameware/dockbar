@@ -1,7 +1,7 @@
 # dockbar
 
 A Windows-style taskbar for macOS, written entirely in Swift. It runs in the
-background, replaces the Dock, and changes what the yellow window button does.
+background, replaces the Dock, and minimizes app windows to the Dockbar icon.
 
 ![dockbar](docs/screenshot.png)
 
