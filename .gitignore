@@ -1,0 +1,7 @@
+dockbar
+.build/
+.DS_Store
+_frames/
+rec*.mov
+.w
+dist/
