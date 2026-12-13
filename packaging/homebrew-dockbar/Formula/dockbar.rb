@@ -2,7 +2,7 @@ class Dockbar < Formula
   desc "Windows-style taskbar for macOS: yellow button hides windows, custom bar replaces the Dock"
   homepage "https://github.com/CraftyGameware/dockbar"
   url "https://github.com/CraftyGameware/dockbar/archive/refs/tags/v0.1.0.tar.gz"
-  sha256 "REPLACE_WITH_SHA256_OF_THE_TAG_TARBALL"
+  sha256 "5665ef03d276ba1dc479561ff597ffd1997f45cea2d8625564e8c300815bf7e9"
   license "MIT"
 
   depends_on :macos
