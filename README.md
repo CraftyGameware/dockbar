@@ -55,17 +55,9 @@ display only.
 
 ## Install
 
-Pick one. All three end with the same two steps: start dockbar, then grant permissions.
+Pick one. Both end with the same two steps: start dockbar, then grant permissions.
 
-### 1. Homebrew
-
-    brew tap CraftyGameware/dockbar
-    brew install dockbar
-
-This builds from source on your Mac. It needs Xcode or the command line tools
-(`xcode-select --install`).
-
-### 2. Build it yourself
+### 1. Build it yourself
 
 You need macOS 14 or later and Xcode or the command line tools from Xcode 26 or newer
 (the Liquid Glass code needs the macOS 26 SDK; on older systems the bar falls back to a
@@ -75,7 +67,7 @@ plain blurred background).
     cd dockbar
     make install        # builds, signs ad hoc, copies to ~/bin/dockbar
 
-### 3. Download a build
+### 2. Download a build
 
 Get `dockbar-<version>.zip` from the
 [Releases page](https://github.com/CraftyGameware/dockbar/releases) (a universal
