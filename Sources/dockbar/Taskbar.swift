@@ -101,6 +101,9 @@ struct BarItem {
     var isSettings = false        // Dockbar's own settings window, shown while it is open
     var isMenu = false            // the first button: shows the system menu instead of acting as an app
     var lit = false               // draws the box (running app; for Finder: has any window)
+    var right = false             // kept in the right-hand group, next to the clock
+    var isDrawer = false          // the button that folds the right-hand group away
+    var launching = false         // still starting up: the icon bounces
 }
 
 /// Pinned apps, read once from the real Dock's preferences.
@@ -121,6 +124,128 @@ func loadPinnedAppURLs() -> [URL] {
     return urls
 }
 
+/// Folds the right-hand group into the drawer button, or opens it again, with a short animation.
+func foldDrawer(_ collapsed: Bool) {
+    guard collapsed != settings.rightCollapsed else { return }
+    if collapsed {
+        for bar in taskbars { bar.animateDrawerFold() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
+            settings.rightCollapsed = true
+            settings.save()
+            for bar in taskbars { bar.finishDrawerFold() }
+        }
+    } else {
+        settings.rightCollapsed = false
+        settings.save()
+        for bar in taskbars { bar.expandPending = true }
+        refreshAllBars()
+    }
+}
+
+/// The soft rounded highlight drawn behind the Apple logo while the shortcut menu is open.
+final class ApplePillView: NSView {
+    override func draw(_ dirtyRect: NSRect) {
+        let dark = UserDefaults.standard.string(forKey: "AppleInterfaceStyle") == "Dark"
+        (dark ? NSColor.white.withAlphaComponent(0.22) : NSColor.black.withAlphaComponent(0.14)).setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: bounds.height / 2, yRadius: bounds.height / 2).fill()
+    }
+}
+
+extension TaskButton {
+    /// A scale about the button's centre, whatever anchor point AppKit gave its layer.
+    private func centeredScale(_ factor: CGFloat) -> CATransform3D {
+        guard let layer = layer else { return CATransform3DIdentity }
+        let dx = bounds.width * (0.5 - layer.anchorPoint.x)
+        let dy = bounds.height * (0.5 - layer.anchorPoint.y)
+        var t = CATransform3DMakeTranslation(dx, dy, 0)
+        t = CATransform3DScale(t, factor, factor, 1)
+        return CATransform3DTranslate(t, -dx, -dy, 0)
+    }
+
+    /// Grows from a speck to full size while fading in.
+    func popIn(duration: CFTimeInterval) {
+        wantsLayer = true
+        guard let layer = layer else { return }
+        let grow = CABasicAnimation(keyPath: "transform")
+        grow.fromValue = NSValue(caTransform3D: centeredScale(0.05))
+        grow.toValue = NSValue(caTransform3D: CATransform3DIdentity)
+        grow.duration = duration
+        grow.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        layer.add(grow, forKey: "pop-in")
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 0.0
+        fade.toValue = 1.0
+        fade.duration = duration
+        layer.add(fade, forKey: "pop-in-fade")
+    }
+
+    /// Shrinks to a speck while fading out, and stays that way (the button is about to be removed).
+    func shrinkAway(duration: CFTimeInterval) {
+        wantsLayer = true
+        guard let layer = layer else { return }
+        let target = centeredScale(0.05)
+        let shrink = CABasicAnimation(keyPath: "transform")
+        shrink.fromValue = NSValue(caTransform3D: CATransform3DIdentity)
+        shrink.toValue = NSValue(caTransform3D: target)
+        shrink.duration = duration
+        shrink.timingFunction = CAMediaTimingFunction(name: .easeIn)
+        shrink.fillMode = .forwards
+        shrink.isRemovedOnCompletion = false
+        layer.add(shrink, forKey: "shrink")
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 1.0
+        fade.toValue = 0.0
+        fade.duration = duration
+        fade.fillMode = .forwards
+        fade.isRemovedOnCompletion = false
+        layer.add(fade, forKey: "shrink-fade")
+    }
+
+    /// Hops up and down, forever, like an app icon in the Dock while it launches.
+    /// `phase` is how far into the cycle to start, so a rebuilt button carries on where the old one was.
+    func startBounce(phase: CFTimeInterval) {
+        wantsLayer = true
+        guard let layer = layer else { return }
+        let sign: CGFloat = (superview?.isFlipped ?? false) ? -1 : 1
+        let hop = CAKeyframeAnimation(keyPath: "transform.translation.y")
+        hop.values = [0, 6, 0, 3, 0, 0].map { NSNumber(value: Double($0) * Double(sign)) }
+        hop.keyTimes = [0, 0.14, 0.28, 0.38, 0.48, 1].map { NSNumber(value: $0) }
+        hop.timingFunctions = [
+            CAMediaTimingFunction(name: .easeOut), CAMediaTimingFunction(name: .easeIn),
+            CAMediaTimingFunction(name: .easeOut), CAMediaTimingFunction(name: .easeIn),
+            CAMediaTimingFunction(name: .linear),
+        ]
+        hop.duration = 1.2
+        hop.repeatCount = .infinity
+        hop.timeOffset = phase
+        layer.add(hop, forKey: "launch-bounce")
+    }
+}
+
+// MARK: - Drawer icon
+
+/// The drawer button: a double chevron while the right-hand group is open, a tray while it is folded away.
+func drawerIcon(collapsed: Bool) -> NSImage {
+    let side = CGFloat(settings.iconSize)
+    let name = collapsed ? "tray.full" : "chevron.right.2"
+    let scale: CGFloat = collapsed ? 0.55 : 0.4
+    return NSImage(size: NSSize(width: side, height: side), flipped: false) { rect in
+        guard let base = NSImage(systemSymbolName: name, accessibilityDescription: nil),
+              let symbol = base.withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: side * scale, weight: .semibold))
+        else { return true }
+        let color = menuLabelColor()
+        let tinted = NSImage(size: symbol.size, flipped: false) { r in
+            symbol.draw(in: r)
+            color.set()
+            r.fill(using: .sourceAtop)
+            return true
+        }
+        tinted.draw(in: NSRect(x: rect.midX - symbol.size.width / 2, y: rect.midY - symbol.size.height / 2,
+                               width: symbol.size.width, height: symbol.size.height))
+        return true
+    }
+}
+
 // MARK: - Pinned apps
 
 func normalizedPath(_ url: URL) -> String {
@@ -135,17 +260,21 @@ final class PinnedStore {
 
     private(set) var urls: [URL] = []   // everything except Finder, in order
     private let fileURL: URL
+    private let includesFinder: Bool
 
-    init() {
+    /// The main list starts from the real Dock's apps and always shows Finder first;
+    /// the right-hand list starts empty and has no Finder.
+    init(fileName: String = "pinned.json", seedFromDock: Bool = true, includesFinder: Bool = true) {
+        self.includesFinder = includesFinder
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         let dir = base.appendingPathComponent("dockbar")
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        fileURL = dir.appendingPathComponent("pinned.json")
+        fileURL = dir.appendingPathComponent(fileName)
 
         if let data = try? Data(contentsOf: fileURL),
            let paths = try? JSONDecoder().decode([String].self, from: data) {
             urls = paths.map { URL(fileURLWithPath: $0) }
-        } else {
+        } else if seedFromDock {
             // First run: start from the apps kept in the real Dock.
             urls = loadPinnedAppURLs().map { URL(fileURLWithPath: normalizedPath($0)) }
             save()
@@ -157,7 +286,12 @@ final class PinnedStore {
         return normalizedPath(url) == normalizedPath(finderURL)
     }
 
-    var all: [URL] { return [PinnedStore.finderURL] + urls }
+    var all: [URL] { return includesFinder ? [PinnedStore.finderURL] + urls : urls }
+
+    func contains(_ url: URL) -> Bool {
+        let p = normalizedPath(url)
+        return urls.contains { normalizedPath($0) == p }
+    }
 
     func isPinned(_ url: URL) -> Bool {
         let p = normalizedPath(url)
@@ -178,6 +312,7 @@ final class PinnedStore {
     }
 
     func remove(_ url: URL) {
+        guard contains(url) else { return }
         let p = normalizedPath(url)
         urls.removeAll { normalizedPath($0) == p }
         save()
@@ -347,8 +482,64 @@ final class PassthroughGlassView: NSGlassEffectView {
 }
 
 final class ClockLabel: NSTextField {
-    // Mouse events pass through to the bar, so right-clicking the clock opens the bar's menu.
-    override func hitTest(_ point: NSPoint) -> NSView? { return nil }
+    var onClick: (() -> Void)?
+
+    // A left click is handled here (it presses the shortcut chosen in settings); every other mouse event passes
+    // through to the bar, so right-clicking the clock still opens the bar's menu.
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard NSApp.currentEvent?.type == .leftMouseDown else { return nil }
+        return super.hitTest(point)
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { return true }
+
+    override func mouseDown(with event: NSEvent) { onClick?() }
+}
+
+/// Show Desktop button beside the clock: pushes every window aside, like the trackpad's spread gesture.
+final class ShowDesktopButton: NSView {
+    private var hovering = false
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        toolTip = "Show Desktop"
+    }
+
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { return true }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        for area in trackingAreas { removeTrackingArea(area) }
+        addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways],
+                                       owner: self, userInfo: nil))
+    }
+
+    override func mouseEntered(with event: NSEvent) { hovering = true; needsDisplay = true }
+    override func mouseExited(with event: NSEvent) { hovering = false; needsDisplay = true }
+
+    override func mouseDown(with event: NSEvent) { performShowDesktop() }
+
+    override func draw(_ dirtyRect: NSRect) {
+        if hovering {
+            NSColor.labelColor.withAlphaComponent(0.10).setFill()
+            NSBezierPath(roundedRect: bounds, xRadius: 6, yRadius: 6).fill()
+        }
+        let config = NSImage.SymbolConfiguration(pointSize: bounds.height * 0.55, weight: .semibold)
+        guard let symbol = NSImage(systemSymbolName: "desktopcomputer", accessibilityDescription: nil)?
+            .withSymbolConfiguration(config) else { return }
+        let color = menuLabelColor()
+        let tinted = NSImage(size: symbol.size, flipped: false) { rect in
+            symbol.draw(in: rect)
+            color.set()
+            rect.fill(using: .sourceAtop)
+            return true
+        }
+        let s = tinted.size
+        tinted.draw(in: NSRect(x: bounds.midX - s.width / 2, y: bounds.midY - s.height / 2,
+                               width: s.width, height: s.height))
+    }
 }
 
 /// Light/dark mode switch at the right end of the bar: a sun in light mode, a crescent moon in dark mode.
@@ -589,7 +780,7 @@ final class TaskButton: NSView {
             NSBezierPath(roundedRect: box, xRadius: 8, yRadius: 8).fill()
         }
 
-        let fraction: CGFloat = item.isMenu ? 1.0 : (!running ? 0.75 : (hidden && settings.ghostHidden ? 0.45 : 1.0))
+        let fraction: CGFloat = (item.isMenu || item.isDrawer) ? 1.0 : (!running ? 0.75 : (hidden && settings.ghostHidden ? 0.45 : 1.0))
         item.icon.draw(in: iconRect, from: .zero, operation: .sourceOver, fraction: fraction)
 
         if running && item.lit && !item.isMenu && (settings.indicatorStyle == "dots" || settings.indicatorStyle == "tabs") {
@@ -707,11 +898,16 @@ final class LockedPanel: NSPanel {
 // MARK: - Bar
 
 let sharedPinnedStore = PinnedStore()
+let sharedRightStore = PinnedStore(fileName: "pinned-right.json", seedFromDock: false, includesFinder: false)
+
+/// The two places a kept app can sit: the main group, or the group next to the clock.
+enum BarSide { case left, right }
 
 final class Taskbar {
     let screenID: CGDirectDisplayID
     let panel: LockedPanel
     let pinnedStore = sharedPinnedStore
+    let rightStore = sharedRightStore
     var items: [BarItem] = []
     var buttons: [TaskButton] = []
     var lastSnapshots: [CGWindowID: (image: CGImage, frame: CGRect)] {
@@ -719,12 +915,21 @@ final class Taskbar {
         set { sharedSnapshots = newValue }
     }
     var refreshPending = false
+    var expandPending = false          // animate the drawer opening at the next rebuild
+    private var folding = false
+    private var launchRequests: [String: Date] = [:]   // launched from the bar; the process may not exist yet
+    private var launchSeen: [String: Date] = [:]       // first time a running app was seen still launching
+    private var lastLaunchSignature = Set<String>()
+    private var skipLeaveAnimation = false
+    private var slideFrom: [String: NSRect]?
+    private var launchTimer: Timer?
     private var clockTimer: Timer?
 
     /// While > 0 (a menu is open or an icon is being dragged) the buttons must not be rebuilt.
     private var deferRefresh = 0
     private let clockLabel = ClockLabel(labelWithString: "")
     private let themeToggle = ThemeToggle(frame: .zero)
+    private let desktopButton = ShowDesktopButton(frame: .zero)
     private let effectView = PassthroughEffectView()
     private var glassView: NSView?   // Liquid Glass backdrop (macOS 26 and later)
     private var clockFormatter = DateFormatter()
@@ -764,8 +969,10 @@ final class Taskbar {
         clockLabel.font = NSFont.systemFont(ofSize: 13, weight: .medium)
         clockLabel.textColor = .labelColor
         clockLabel.alignment = .right
+        clockLabel.onClick = { performClockAction() }
         content.addSubview(clockLabel)
         content.addSubview(themeToggle)
+        content.addSubview(desktopButton)
         DistributedNotificationCenter.default().addObserver(
             forName: Notification.Name("AppleInterfaceThemeChangedNotification"), object: nil, queue: .main
         ) { [weak self] _ in
@@ -775,6 +982,7 @@ final class Taskbar {
             }
         }
         clockTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.updateClock() }
+        launchTimer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in self?.checkLaunching() }
         configureClock()
         panel.orderFrontRegardless()
 
@@ -810,6 +1018,7 @@ final class Taskbar {
     /// Takes the bar off its display (the display was unplugged).
     func close() {
         clockTimer?.invalidate()
+        launchTimer?.invalidate()
         panel.orderOut(nil)
     }
 
@@ -918,6 +1127,12 @@ final class Taskbar {
         let w = clockLabel.frame.width
         let h = clockLabel.frame.height
         clockLabel.frame = NSRect(x: toggleFrame.minX - w - 8, y: (barHeight - h) / 2, width: w, height: h)
+        desktopButton.isHidden = !settings.showDesktopButton
+        let clockEdge = clockLabel.isHidden ? toggleFrame.minX : clockLabel.frame.minX
+        desktopButton.frame = NSRect(x: clockEdge - side - 6, y: (barHeight - side) / 2, width: side, height: side)
+        desktopButton.needsDisplay = true
+        // The clock's width changes the room for the right-hand icons (and for centering).
+        if !buttons.isEmpty && dragButton == nil && !externalHover && deferRefresh == 0 { applyLayout() }
     }
 
     func reposition() {
@@ -951,8 +1166,10 @@ final class Taskbar {
 
         func add(app: NSRunningApplication?, key: String, name: String, url: URL?, icon: NSImage, pinned: Bool) {
             guard let app = app else {
-                result.append(BarItem(key: key, name: name, url: url, icon: icon, app: nil,
-                                      windows: [], pinned: pinned, active: false, dimmed: false))
+                var idle = BarItem(key: key, name: name, url: url, icon: icon, app: nil,
+                                   windows: [], pinned: pinned, active: false, dimmed: false)
+                idle.launching = isLaunching(key: key, app: nil)
+                result.append(idle)
                 return
             }
             let isFinder = url.map { PinnedStore.isFinder($0) } ?? false
@@ -963,6 +1180,7 @@ final class Taskbar {
                                windows: windows, pinned: pinned, active: app.isActive && !dimmed, dimmed: dimmed)
             // Finder is always running; only its open windows (even minimized ones) light it up.
             item.lit = isFinder ? !windows.isEmpty : true
+            item.launching = isLaunching(key: key, app: app)
             result.append(item)
         }
 
@@ -981,6 +1199,26 @@ final class Taskbar {
             let isFinder = PinnedStore.isFinder(url)
             add(app: match, key: bundleID ?? normalizedPath(url), name: isFinder ? "Finder" : name, url: url,
                 icon: isFinder ? folderTileIcon : cachedIcon(for: url), pinned: true)
+        }
+        for url in rightStore.urls {
+            let bundleID = Bundle(url: url)?.bundleIdentifier
+            let match = running.first { $0.bundleIdentifier == bundleID && !used.contains($0.processIdentifier) }
+            // Folded drawer: a running app is also shown in the main icon set (added further down as
+            // an ordinary running app) so it can be hidden and restored; the drawer menu still lists it.
+            if let m = match, !settings.rightCollapsed { used.insert(m.processIdentifier) }
+            add(app: match, key: "right-" + (bundleID ?? normalizedPath(url)),
+                name: FileManager.default.displayName(atPath: normalizedPath(url)), url: url,
+                icon: cachedIcon(for: url), pinned: true)
+            result[result.count - 1].right = true
+        }
+        if !rightStore.urls.isEmpty {
+            let collapsed = settings.rightCollapsed
+            var drawerItem = BarItem(key: "dockbar-drawer",
+                                     name: collapsed ? "Show drawer apps" : "Collapse drawer",
+                                     url: nil, icon: drawerIcon(collapsed: collapsed), app: nil,
+                                     windows: [], pinned: false, active: false, dimmed: false)
+            drawerItem.isDrawer = true
+            result.append(drawerItem)
         }
         for app in running where !used.contains(app.processIdentifier) {
             add(app: app, key: app.bundleIdentifier ?? "pid\(app.processIdentifier)",
@@ -1002,13 +1240,21 @@ final class Taskbar {
     func refresh() {
         if animationsRunning > 0 || deferRefresh > 0 { refreshPending = true; return }
         refreshPending = false
-        items = currentItems()
+        let fresh = currentItems()
+        if skipLeaveAnimation {
+            skipLeaveAnimation = false
+        } else if animateLeaving(fresh: fresh) {
+            return                          // quitting apps shrink away first; the bar is rebuilt after
+        }
+        items = fresh
+        let oldKeys = Set(buttons.map { $0.item.key })
+        let hadButtons = !buttons.isEmpty
         for b in buttons { b.removeFromSuperview() }
         buttons = []
-        var x: CGFloat = 8
         for item in items {
+            if item.right && settings.rightCollapsed { continue }      // folded into the drawer
             let width = (item.isMenu && menuLabelWidth() > 0) ? menuLayout().width : buttonWidth
-            let button = TaskButton(item: item, frame: NSRect(x: x, y: 0, width: width, height: barHeight))
+            let button = TaskButton(item: item, frame: NSRect(x: 0, y: 0, width: width, height: barHeight))
             button.onClick = { [weak self] b in self?.click(b) }
             button.onRightClick = { [weak self] b, event in self?.showContextMenu(for: b, event: event) }
             button.onPressBegan = { [weak self] in self?.deferRefresh += 1 }
@@ -1018,7 +1264,156 @@ final class Taskbar {
             button.onDragDropped = { [weak self] _, point in self?.endDrag(at: point) }
             panel.contentView?.addSubview(button)
             buttons.append(button)
-            x += width + buttonSpacing
+        }
+        applyLayout()
+        if let from = slideFrom {
+            // Icons to the right of a vanished one slide over instead of jumping.
+            slideFrom = nil
+            var moves: [(TaskButton, NSRect)] = []
+            for b in buttons {
+                if let old = from[b.item.key], abs(old.minX - b.frame.minX) > 1, old.size == b.frame.size {
+                    moves.append((b, b.frame))
+                    b.frame = old
+                }
+            }
+            if !moves.isEmpty {
+                deferRefresh += 1
+                NSAnimationContext.runAnimationGroup({ context in
+                    context.duration = 0.2
+                    context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                    for (b, f) in moves { b.animator().frame = f }
+                }, completionHandler: { [weak self] in self?.endDefer() })
+            }
+        }
+        if hadButtons {
+            for b in buttons where !oldKeys.contains(b.item.key) && !b.item.pinned
+                && !b.item.isMenu && !b.item.isSettings && !b.item.isDrawer {
+                b.popIn(duration: 0.22)     // a newly launched app grows into place
+            }
+        }
+        for b in buttons where b.item.launching {
+            let since = launchRequests[b.item.key] ?? launchSeen[b.item.key] ?? Date()
+            b.startBounce(phase: Date().timeIntervalSince(since).truncatingRemainder(dividingBy: 1.2))
+        }
+        if expandPending {
+            expandPending = false
+            animateDrawerExpand()
+        }
+    }
+
+    /// Whether an app is still starting: launched from the bar, or running but not finished launching.
+    private func isLaunching(key: String, app: NSRunningApplication?) -> Bool {
+        let now = Date()
+        if let app = app {
+            if app.isFinishedLaunching {
+                launchRequests[key] = nil
+                launchSeen[key] = nil
+                return false
+            }
+            let since = launchSeen[key] ?? launchRequests[key] ?? now
+            launchSeen[key] = since
+            return now.timeIntervalSince(since) < 60
+        }
+        if let asked = launchRequests[key] {
+            if now.timeIntervalSince(asked) < 20 { return true }
+            launchRequests[key] = nil
+        }
+        return false
+    }
+
+    private func launchSignature() -> Set<String> {
+        var set = Set<String>()
+        let me = getpid()
+        for app in NSWorkspace.shared.runningApplications
+        where app.activationPolicy == .regular && app.processIdentifier != me && !app.isTerminated && !app.isFinishedLaunching {
+            set.insert("pid\(app.processIdentifier)")
+        }
+        let now = Date()
+        for (key, asked) in launchRequests where now.timeIntervalSince(asked) < 20 { set.insert("req-" + key) }
+        return set
+    }
+
+    /// Rebuilds the bar when an app starts or finishes launching, so its icon starts or stops bouncing.
+    private func checkLaunching() {
+        let signature = launchSignature()
+        guard signature != lastLaunchSignature else { return }
+        lastLaunchSignature = signature
+        refresh()
+    }
+
+    /// Icons of apps that just quit (and are not kept in the bar) shrink away; returns true if any did,
+    /// in which case the bar is rebuilt once the animation is over.
+    private func animateLeaving(fresh: [BarItem]) -> Bool {
+        guard !buttons.isEmpty else { return false }
+        let newKeys = Set(fresh.map { $0.key })
+        let leaving = buttons.filter { b in
+            let i = b.item
+            return !i.pinned && !i.isMenu && !i.isSettings && !i.isDrawer && !i.right && !newKeys.contains(i.key)
+        }
+        guard !leaving.isEmpty else { return false }
+        deferRefresh += 1
+        for b in leaving { b.shrinkAway(duration: 0.18) }
+        refreshPending = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+            guard let self = self else { return }
+            var frames: [String: NSRect] = [:]
+            for b in self.buttons where frames[b.item.key] == nil { frames[b.item.key] = b.frame }
+            self.slideFrom = frames
+            self.skipLeaveAnimation = true
+            self.endDefer()
+        }
+        return true
+    }
+
+    /// Right-hand icons slide out of the drawer button and fade in.
+    private func animateDrawerExpand() {
+        let rights = buttons.filter { $0.item.right }
+        guard !rights.isEmpty, let drawer = buttons.first(where: { $0.item.isDrawer }) else { return }
+        let drawerFinal = drawer.frame
+        let finals = rights.map { $0.frame }
+        let startX = rightEdgeX() - drawer.frame.width + buttonSpacing
+        drawer.frame.origin.x = startX
+        for b in rights {
+            b.alphaValue = 0
+            b.frame.origin.x = startX
+        }
+        deferRefresh += 1
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = 0.22
+            context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            drawer.animator().frame = drawerFinal
+            for (i, b) in rights.enumerated() {
+                b.animator().alphaValue = 1
+                b.animator().frame = finals[i]
+            }
+        }, completionHandler: { [weak self] in self?.endDefer() })
+    }
+
+    /// Right-hand icons slide into the drawer button and fade out; the bar is rebuilt once folded.
+    func animateDrawerFold() {
+        let rights = buttons.filter { $0.item.right }
+        guard !folding, !rights.isEmpty, let drawer = buttons.first(where: { $0.item.isDrawer }) else { return }
+        folding = true
+        deferRefresh += 1
+        let foldedX = rightEdgeX() - drawer.frame.width + buttonSpacing
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = 0.2
+            context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            drawer.animator().frame = NSRect(x: foldedX, y: 0, width: drawer.frame.width, height: barHeight)
+            for b in rights {
+                b.animator().alphaValue = 0
+                b.animator().frame = NSRect(x: foldedX, y: 0, width: b.frame.width, height: barHeight)
+            }
+        }, completionHandler: nil)
+    }
+
+    func finishDrawerFold() {
+        refreshPending = true
+        if folding {
+            folding = false
+            endDefer()                       // releases the hold taken when the fold began
+        } else if deferRefresh == 0 {
+            refresh()
         }
     }
 
@@ -1038,14 +1433,23 @@ final class Taskbar {
 
     /// The app's button.
     func iconRectCG(for app: NSRunningApplication) -> CGRect? {
-        guard let button = buttons.first(where: { $0.item.app?.processIdentifier == app.processIdentifier }) else { return nil }
-        return screenIconRect(for: button)
+        if let button = buttons.first(where: { $0.item.app?.processIdentifier == app.processIdentifier }) {
+            return screenIconRect(for: button)
+        }
+        // An app folded into the drawer animates to the drawer button.
+        if items.contains(where: { $0.right && $0.app?.processIdentifier == app.processIdentifier }),
+           let drawer = buttons.first(where: { $0.item.isDrawer }) { return screenIconRect(for: drawer) }
+        return nil
     }
 
     /// The button of the app that owns this window.
     func iconRectCG(forWindowID wid: CGWindowID) -> CGRect? {
-        guard let button = buttons.first(where: { b in b.item.windows.contains { $0.wid == wid } }) else { return nil }
-        return screenIconRect(for: button)
+        if let button = buttons.first(where: { b in b.item.windows.contains { $0.wid == wid } }) {
+            return screenIconRect(for: button)
+        }
+        if items.contains(where: { $0.right && $0.windows.contains { $0.wid == wid } }),
+           let drawer = buttons.first(where: { $0.item.isDrawer }) { return screenIconRect(for: drawer) }
+        return nil
     }
 
     // MARK: clicks
@@ -1054,8 +1458,14 @@ final class Taskbar {
         let item = button.item
         if item.isMenu { showSystemMenu(for: button); return }
         if item.isSettings { settingsController.show(); return }
+        if item.isDrawer {
+            if settings.rightCollapsed { showDrawerMenu(for: button) } else { setDrawerCollapsed(true) }
+            return
+        }
         guard let app = item.app else {
             if let url = item.url {
+                launchRequests[item.key] = Date()
+                refresh()                       // starts the bounce right away
                 let cfg = NSWorkspace.OpenConfiguration()
                 cfg.activates = true
                 NSWorkspace.shared.openApplication(at: url, configuration: cfg, completionHandler: nil)
@@ -1143,8 +1553,124 @@ final class Taskbar {
         popUp(menu, from: button)
     }
 
+    // MARK: drawer
+
+    func setDrawerCollapsed(_ collapsed: Bool) {
+        foldDrawer(collapsed)
+    }
+
+    /// Folded drawer: a menu of everything kept in it, with a way to open it again.
+    func showDrawerMenu(for button: TaskButton) {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        menu.addItem(makeMenuItem("Expand Drawer") { [weak self] in self?.setDrawerCollapsed(false) })
+        menu.addItem(NSMenuItem.separator())
+        for item in items where item.right {
+            menu.addItem(drawerMenuItem(for: item))
+        }
+        popUp(menu, from: button)
+    }
+
+    private func drawerMenuItem(for item: BarItem) -> NSMenuItem {
+        let mi: NSMenuItem
+        if let app = item.app, !app.isHidden, item.windows.count > 1 {
+            mi = NSMenuItem(title: item.name, action: nil, keyEquivalent: "")
+            let sub = NSMenu()
+            sub.autoenablesItems = false
+            for w in item.windows {
+                var title = w.title.isEmpty ? "Untitled" : w.title
+                if w.parked || w.minimized { title += "  \u{2014}  hidden" }
+                sub.addItem(makeMenuItem(title) { [weak self] in self?.activate(window: w, of: app, toggle: false) })
+            }
+            mi.submenu = sub
+        } else {
+            mi = makeMenuItem(item.name) { [weak self] in self?.openFromDrawer(item) }
+        }
+        if let url = item.url { mi.attributedTitle = iconTitle(item.name, path: normalizedPath(url)) }
+        if item.app != nil { mi.state = .on }      // running
+        return mi
+    }
+
+    private func openFromDrawer(_ item: BarItem) {
+        guard let app = item.app else {
+            if let url = item.url {
+                let cfg = NSWorkspace.OpenConfiguration()
+                cfg.activates = true
+                NSWorkspace.shared.openApplication(at: url, configuration: cfg, completionHandler: nil)
+            }
+            return
+        }
+        if app.isHidden { reveal(app); return }
+        if let w = item.windows.first {
+            activate(window: w, of: app, toggle: false)
+        } else {
+            reveal(app)
+        }
+    }
+
     /// First button: an Apple-menu style list of system actions.
     func showSystemMenu(for button: TaskButton) {
+        popUp(systemMenu(), from: button)
+    }
+
+    /// Opens the shortcut menu under the Apple logo, with a highlight pill behind the logo while it is open.
+    /// `pill` is the logo's highlight rectangle in AppKit screen coordinates.
+    func popUpAppleMenu(pill: NSRect) {
+        let panel = NSPanel(contentRect: pill, styleMask: [.borderless, .nonactivatingPanel],
+                            backing: .buffered, defer: false)
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false
+        panel.ignoresMouseEvents = true
+        panel.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
+        panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
+        panel.isReleasedWhenClosed = false
+        panel.contentView = ApplePillView(frame: NSRect(origin: .zero, size: pill.size))
+        panel.orderFrontRegardless()
+        deferRefresh += 1
+        appleMenu().popUp(positioning: nil, at: NSPoint(x: pill.minX - 1, y: pill.minY - 8), in: nil)
+        endDefer()
+        panel.orderOut(nil)
+    }
+
+    /// The shortcut menu: quick-access folders and files, a divider, then favorite apps.
+    func appleMenu() -> NSMenu {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        func openApp(_ path: String) { NSWorkspace.shared.open(URL(fileURLWithPath: path)) }
+
+        var anyQuick = false
+        for path in quickAccessStore.paths where FileManager.default.fileExists(atPath: path) {
+            let name = FileManager.default.displayName(atPath: path)
+            let mi = makeMenuItem(name) { openApp(path) }
+            mi.attributedTitle = iconTitle(name, path: path)
+            menu.addItem(mi)
+            anyQuick = true
+        }
+        if settings.trashInMenu {
+            let mi = makeMenuItem("Trash") { openTrash() }
+            mi.attributedTitle = iconTitle("Trash", path: trashPath)
+            menu.addItem(mi)
+            anyQuick = true
+        }
+        let favorites = favoriteAppsStore.paths.filter { FileManager.default.fileExists(atPath: $0) }
+        if anyQuick && !favorites.isEmpty { menu.addItem(NSMenuItem.separator()) }
+        for path in favorites {
+            let name = FileManager.default.displayName(atPath: path).replacingOccurrences(of: ".app", with: "")
+            let mi = makeMenuItem(name) { openApp(path) }
+            mi.attributedTitle = iconTitle(name, path: path)
+            menu.addItem(mi)
+        }
+        if !anyQuick && favorites.isEmpty {
+            let empty = NSMenuItem(title: "Add items in Dockbar Settings > Apple Menu", action: nil, keyEquivalent: "")
+            empty.isEnabled = false
+            menu.addItem(empty)
+        }
+        return menu
+    }
+
+    /// The system menu behind the Menu button: About This Mac, Settings, Applications, Force Quit, power items.
+    func systemMenu() -> NSMenu {
         let menu = NSMenu()
         menu.autoenablesItems = false
         func openApp(_ path: String) { NSWorkspace.shared.open(URL(fileURLWithPath: path)) }
@@ -1178,7 +1704,7 @@ final class Taskbar {
         menu.addItem(NSMenuItem.separator())
         menu.addItem(makeMenuItem("Lock Screen") { sendKeyChord(key: 12, flags: [.maskCommand, .maskControl]) })
         menu.addItem(makeMenuItem("Log Out\u{2026}") { launchTool("/usr/bin/osascript", ["-e", "tell application \"loginwindow\" to \u{00AB}event aevtlogo\u{00BB}"]) })
-        popUp(menu, from: button)
+        return menu
     }
 
     /// Right click: Quit, and keep/remove from the bar.
@@ -1191,6 +1717,18 @@ final class Taskbar {
             settingsMenu.addItem(makeMenuItem("Close Settings") { settingsController.close() })
             deferRefresh += 1
             NSMenu.popUpContextMenu(settingsMenu, with: event, for: button)
+            endDefer()
+            return
+        }
+        if item.isDrawer {
+            let drawerMenu = NSMenu()
+            drawerMenu.autoenablesItems = false
+            let collapsed = settings.rightCollapsed
+            drawerMenu.addItem(makeMenuItem(collapsed ? "Expand Drawer" : "Collapse Drawer") { [weak self] in
+                self?.setDrawerCollapsed(!collapsed)
+            })
+            deferRefresh += 1
+            NSMenu.popUpContextMenu(drawerMenu, with: event, for: button)
             endDefer()
             return
         }
@@ -1216,13 +1754,18 @@ final class Taskbar {
         }
         if let url = item.url, !PinnedStore.isFinder(url) {
             if item.pinned {
+                let toRight = !item.right
+                menu.addItem(makeMenuItem(toRight ? "Move to Right Side" : "Move to Left Side") { [weak self] in
+                    self?.keep(url, side: toRight ? .right : .left, at: Int.max, itemExcluded: false)
+                    self?.refresh()
+                })
                 menu.addItem(makeMenuItem("Remove from Dockbar") { [weak self] in
-                    self?.pinnedStore.remove(url)
+                    self?.unkeep(url)
                     self?.refresh()
                 })
             } else {
                 menu.addItem(makeMenuItem("Keep in Dockbar") { [weak self] in
-                    self?.pinnedStore.place(url, at: Int.max)
+                    self?.keep(url, side: .left, at: Int.max, itemExcluded: false)
                     self?.refresh()
                 })
             }
@@ -1230,6 +1773,140 @@ final class Taskbar {
         deferRefresh += 1
         NSMenu.popUpContextMenu(menu, with: event, for: button)
         endDefer()
+    }
+
+    // MARK: layout
+
+    private struct BarLayout {
+        var frames: [(TaskButton, NSRect)] = []
+        var gapX: CGFloat?          // where the open slot starts, if a gap was asked for
+        var leftMaxX: CGFloat = 0   // right end of the left (or centered) icons
+        var rightMinX: CGFloat = 0  // left end of the right-hand group
+    }
+
+    private struct GapSpec: Equatable {
+        var side: BarSide
+        var index: Int              // position among the kept apps of that side
+    }
+
+    private func isFinderButton(_ b: TaskButton) -> Bool {
+        return b.item.url.map { PinnedStore.isFinder($0) } ?? false
+    }
+
+    /// Where the right-hand icons end: just left of the clock (or the light/dark switch if the clock is hidden).
+    private func rightEdgeX() -> CGFloat {
+        var limit = clockLabel.isHidden ? themeToggle.frame.minX : clockLabel.frame.minX
+        if !desktopButton.isHidden { limit = desktopButton.frame.minX }
+        return limit - 10
+    }
+
+    /// Where every button goes. `gap` leaves an empty slot for an icon that is being dragged in or moved;
+    /// `skipped` is left out (the icon being dragged).
+    private func layoutTargets(gap: GapSpec?, skipping skipped: TaskButton? = nil) -> BarLayout {
+        let list = buttons.filter { $0 !== skipped }
+        let menu = list.filter { $0.item.isMenu }
+        let finder = list.filter { isFinderButton($0) }
+        let keptLeft = list.filter { $0.item.pinned && !$0.item.right && !$0.item.isMenu && !isFinderButton($0) }
+        let keptRight = list.filter { $0.item.right }
+        let others = list.filter { !$0.item.pinned && !$0.item.isMenu && !$0.item.isDrawer }
+        let drawer = list.filter { $0.item.isDrawer }
+        let folded = settings.rightCollapsed
+
+        func slots(_ group: [TaskButton], _ side: BarSide) -> [TaskButton?] {
+            var result: [TaskButton?] = group
+            if let g = gap, g.side == side { result.insert(nil, at: max(0, min(g.index, result.count))) }
+            return result
+        }
+        func width(_ b: TaskButton?) -> CGFloat { return (b?.frame.width ?? buttonWidth) + buttonSpacing }
+
+        var layout = BarLayout()
+        func place(_ seq: [TaskButton?], from start: CGFloat) -> CGFloat {
+            var x = start
+            for slot in seq {
+                if let b = slot {
+                    layout.frames.append((b, NSRect(x: x, y: 0, width: b.frame.width, height: barHeight)))
+                } else {
+                    layout.gapX = x
+                }
+                x += width(slot)
+            }
+            return x
+        }
+
+        // Right-hand group, ending at the clock.
+        var rightSeq: [TaskButton?] = drawer
+        if folded { for b in keptRight { rightSeq.append(b) } } else { rightSeq += slots(keptRight, .right) }
+        let rightEdge = rightEdgeX()
+        let rightTotal = rightSeq.reduce(CGFloat(0)) { $0 + width($1) }
+        let rightStart = rightEdge - rightTotal + buttonSpacing
+        _ = place(rightSeq, from: rightStart)
+        layout.rightMinX = rightSeq.isEmpty ? rightEdge : rightStart
+        if folded, let g = gap, g.side == .right { layout.gapX = layout.frames.first(where: { $0.0.item.isDrawer })?.1.minX }
+
+        // Main group: Finder, kept apps, then whatever else is running.
+        var leftSeq: [TaskButton?] = []
+        for b in finder { leftSeq.append(b) }
+        leftSeq += slots(keptLeft, .left)
+        for b in others { leftSeq.append(b) }
+        let menuSeq: [TaskButton?] = menu
+
+        if settings.centerIcons {
+            var seq = leftSeq
+            var leftBound: CGFloat = 8
+            if settings.menuStaysLeft {
+                let menuWidth = menu.first.map { $0.frame.width + buttonSpacing } ?? 0
+                _ = place(menuSeq, from: 8)
+                leftBound = 8 + menuWidth
+            } else {
+                seq = menuSeq + leftSeq
+            }
+            let total = seq.reduce(CGFloat(0)) { $0 + width($1) } - buttonSpacing
+            let rightBound = rightSeq.isEmpty ? rightEdge : layout.rightMinX - 12
+            var start = (panel.frame.width - total) / 2
+            start = min(start, rightBound - total)
+            start = max(start, leftBound)
+            let end = place(seq, from: start)
+            layout.leftMaxX = end
+        } else {
+            let end = place(menuSeq + leftSeq, from: 8)
+            layout.leftMaxX = end
+        }
+        return layout
+    }
+
+    private func applyLayout() {
+        for (b, f) in layoutTargets(gap: nil).frames { b.frame = f }
+    }
+
+    /// Which side and which slot among the kept apps a cursor at `x` (bar coordinates) points at.
+    private func gapTarget(forX x: CGFloat, skipping skipped: TaskButton?) -> GapSpec {
+        let base = layoutTargets(gap: nil, skipping: skipped)
+        let rightCount = buttons.filter { $0 !== skipped && $0.item.right }.count
+        let zoneX = rightCount == 0 ? base.rightMinX - buttonWidth * 2 : base.rightMinX - buttonWidth / 2
+        if x > max(zoneX, base.leftMaxX) {
+            let index = base.frames.filter { $0.0.item.right && $0.1.midX < x }.count
+            return GapSpec(side: .right, index: settings.rightCollapsed ? Int.max : index)
+        }
+        let index = base.frames.filter { pair in
+            let item = pair.0.item
+            return item.pinned && !item.right && !item.isMenu && !isFinderButton(pair.0) && pair.1.midX < x
+        }.count
+        return GapSpec(side: .left, index: index)
+    }
+
+    /// Keeps `url` on one side of the bar at `index`. `itemExcluded` says the index was worked out
+    /// without the app's own icon (true while dragging one of the bar's own icons).
+    func keep(_ url: URL, side: BarSide, at index: Int, itemExcluded: Bool) {
+        let target = side == .left ? pinnedStore : rightStore
+        let other = side == .left ? rightStore : pinnedStore
+        other.remove(url)
+        if itemExcluded { target.remove(url) }
+        target.place(url, at: index)
+    }
+
+    func unkeep(_ url: URL) {
+        pinnedStore.remove(url)
+        rightStore.remove(url)
     }
 
     // MARK: drag and drop
@@ -1240,10 +1917,10 @@ final class Taskbar {
         return objects.filter { $0.pathExtension.lowercased() == "app" }
     }
 
-    /// Where a drop at `x` lands in the list of kept apps (Finder excluded).
+    /// Where a drop at `x` lands in the main group, if no gap was worked out during the hover.
     private func insertionIndex(forX x: CGFloat) -> Int {
         return buttons.filter { b in
-            b.item.pinned && !(b.item.url.map { PinnedStore.isFinder($0) } ?? true) && b.frame.midX < x
+            b.item.pinned && !b.item.right && !(b.item.url.map { PinnedStore.isFinder($0) } ?? true) && b.frame.midX < x
         }.count
     }
 
@@ -1254,12 +1931,13 @@ final class Taskbar {
         if !externalHover {
             externalHover = true
             deferRefresh += 1
-            dragGap = Int.min
+            dragLaidOut = false
         }
-        let gap = gapIndex(forCenterX: x)
-        if gap != dragGap {
-            dragGap = gap
-            layoutForDrag(gap: gap)
+        let spec = gapTarget(forX: x, skipping: nil)
+        if !dragLaidOut || spec != dragTarget {
+            dragLaidOut = true
+            dragTarget = spec
+            layoutForDrag(spec)
         }
     }
 
@@ -1267,17 +1945,19 @@ final class Taskbar {
     func externalDragEnded() {
         guard externalHover else { return }
         externalHover = false
-        dragGap = Int.min
+        dragLaidOut = false
+        dragTarget = nil
         dragGapX = nil
         refreshPending = true
         endDefer()
     }
 
     func handleDrop(_ info: NSDraggingInfo, atX x: CGFloat) -> Bool {
-        var index = dragGap >= 0 ? dragGap : insertionIndex(forX: x)
+        let spec = dragTarget ?? GapSpec(side: .left, index: insertionIndex(forX: x))
+        var index = spec.index
         var changed = false
         for url in droppableApps(in: info.draggingPasteboard) {
-            pinnedStore.place(url, at: index)
+            keep(url, side: spec.side, at: index, itemExcluded: false)
             index += 1
             changed = true
         }
@@ -1289,59 +1969,19 @@ final class Taskbar {
     private var dragButton: TaskButton?
     private var dragOverlay: NSPanel?
     private var dragOffset = NSPoint.zero          // cursor minus the icon's center, at pickup
-    private var dragGap = Int.min                  // where the gap is open (Int.min = nothing applied yet, -1 = none)
+    private var dragTarget: GapSpec?               // where the gap is open (nil = no gap)
+    private var dragLaidOut = false                // false until the first layout of this drag
     private var dragGapX: CGFloat?
     private let dragRemoveDistance: CGFloat = 24   // how far above the bar counts as "off the bar"
 
-    private func isFinderButton(_ b: TaskButton) -> Bool {
-        return b.item.url.map { PinnedStore.isFinder($0) } ?? false
-    }
-
-    /// The bar's buttons split into: fixed ones at the left, kept apps (without the dragged one), the rest.
-    private func dragGroups() -> (fixed: [TaskButton], kept: [TaskButton], others: [TaskButton]) {
-        let fixed = buttons.filter { $0.item.isMenu || isFinderButton($0) }
-        let kept = buttons.filter { b in
-            b !== dragButton && b.item.pinned && !b.item.isMenu && !isFinderButton(b)
-        }
-        let others = buttons.filter { b in b !== dragButton && !b.item.pinned && !b.item.isMenu }
-        return (fixed, kept, others)
-    }
-
-    /// Which gap the dragged icon is hovering over, counted among the kept apps.
-    private func gapIndex(forCenterX centerX: CGFloat) -> Int {
-        let g = dragGroups()
-        var x: CGFloat = 8
-        for b in g.fixed { x += b.frame.width + buttonSpacing }
-        var index = 0
-        for b in g.kept {
-            if centerX > x + b.frame.width / 2 { index += 1 }
-            x += b.frame.width + buttonSpacing
-        }
-        return index
-    }
-
-    /// Slides every other icon into place, leaving a gap at `gap` (-1 = no gap).
-    private func layoutForDrag(gap: Int) {
-        let g = dragGroups()
-        var targets: [(TaskButton, NSRect)] = []
-        var x: CGFloat = 8
-        func put(_ b: TaskButton) {
-            targets.append((b, NSRect(x: x, y: 0, width: b.frame.width, height: barHeight)))
-            x += b.frame.width + buttonSpacing
-        }
-        for b in g.fixed { put(b) }
-        var gapX: CGFloat?
-        for (i, b) in g.kept.enumerated() {
-            if gap == i { gapX = x; x += buttonWidth + buttonSpacing }
-            put(b)
-        }
-        if gap >= g.kept.count { gapX = x; x += buttonWidth + buttonSpacing }
-        for b in g.others { put(b) }
-        dragGapX = gapX
+    /// Slides every other icon into place, leaving a gap at `gap` (nil = no gap).
+    private func layoutForDrag(_ gap: GapSpec?) {
+        let layout = layoutTargets(gap: gap, skipping: dragButton)
+        dragGapX = layout.gapX
         NSAnimationContext.runAnimationGroup({ context in
             context.duration = 0.18
             context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-            for (b, f) in targets { b.animator().frame = f }
+            for (b, f) in layout.frames { b.animator().frame = f }
         }, completionHandler: nil)
     }
 
@@ -1374,7 +2014,8 @@ final class Taskbar {
         overlay.contentView = imageView
         overlay.orderFrontRegardless()
         dragOverlay = overlay
-        dragGap = Int.min
+        dragTarget = nil
+        dragLaidOut = false
         button.alphaValue = 0          // its slot stays; the overlay is the icon you are holding
         updateDrag(at: cursor)
     }
@@ -1385,10 +2026,11 @@ final class Taskbar {
         overlay.setFrameOrigin(NSPoint(x: cursor.x - dragOffset.x - big / 2, y: cursor.y - dragOffset.y - big / 2))
         let zone = dragZone(for: cursor)
         overlay.alphaValue = zone == .bar ? 1.0 : 0.6
-        let gap = zone == .bar ? gapIndex(forCenterX: overlay.frame.midX - panel.frame.minX) : -1
-        if gap != dragGap {
-            dragGap = gap
-            layoutForDrag(gap: gap)
+        let spec: GapSpec? = zone == .bar ? gapTarget(forX: overlay.frame.midX - panel.frame.minX, skipping: dragButton) : nil
+        if !dragLaidOut || spec != dragTarget {
+            dragLaidOut = true
+            dragTarget = spec
+            layoutForDrag(spec)
         }
     }
 
@@ -1401,7 +2043,8 @@ final class Taskbar {
             guard let self = self else { return }
             self.dragOverlay = nil
             self.dragButton = nil
-            self.dragGap = Int.min
+            self.dragTarget = nil
+            self.dragLaidOut = false
             self.dragGapX = nil
             self.refreshPending = true
             self.endDefer()
@@ -1409,7 +2052,7 @@ final class Taskbar {
         let zone = dragZone(for: cursor)
         if zone != .bar {
             if zone == .remove, button.item.pinned, let url = button.item.url, !PinnedStore.isFinder(url) {
-                pinnedStore.remove(url)
+                unkeep(url)
                 // The icon swells and fades away.
                 let grown = overlay.frame.insetBy(dx: -overlay.frame.width * 0.15, dy: -overlay.frame.height * 0.15)
                 NSAnimationContext.runAnimationGroup({ context in
@@ -1423,9 +2066,8 @@ final class Taskbar {
             return
         }
         guard let url = button.item.url, !PinnedStore.isFinder(url) else { finish(); return }
-        let gap = dragGap >= 0 ? dragGap : gapIndex(forCenterX: overlay.frame.midX - panel.frame.minX)
-        pinnedStore.remove(url)
-        pinnedStore.place(url, at: gap)
+        let spec = dragTarget ?? gapTarget(forX: overlay.frame.midX - panel.frame.minX, skipping: button)
+        keep(url, side: spec.side, at: spec.index, itemExcluded: true)
         // Settle into the gap, then rebuild the bar.
         let size = CGFloat(settings.iconSize)
         let slotX = (dragGapX ?? button.frame.minX) + (buttonWidth - size) / 2

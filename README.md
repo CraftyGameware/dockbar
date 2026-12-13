@@ -1,7 +1,7 @@
 # dockbar
 
 A Windows-style taskbar for macOS, written entirely in Swift. It runs in the
-background, replaces the Dock, and minimizes app windows to the Dockbar icon.
+background, replaces the Dock, and hides app windows into their icon on the bar.
 
 ![dockbar](docs/screenshot.png)
 
@@ -17,6 +17,11 @@ untested.
 - The **yellow button hides one window** with a scale-and-fade animation into the app's
   icon on the bar (no genie effect). The app's other windows stay where they are.
 - **Option-click** the yellow button for the normal macOS minimize.
+- Optional (Settings > Running Apps): the **green button fills the screen** (not full screen mode) with a
+  smooth animation; **Option-click** it for true full screen. Clicking it again animates the window back to
+  its earlier size and position. Hovering still shows the system's window menu.
+- Optional (Settings > Running Apps): **double-click a title bar for true full screen.** Buttons, tabs
+  and fields in the title bar are left alone.
 - Red and green buttons are untouched.
 
 **The bar**
@@ -27,23 +32,39 @@ untested.
   Settings, an Applications submenu with icons, Force Quit, Sleep, Restart, Shut Down,
   Lock Screen and Log Out. Its text label, size and color are configurable.
 - **Second button** (Finder folder): lights up only while Finder has a window,
-  including a minimized one. It can't be removed.
+  including a minimized one. It can't be removed. Clicking it opens a Finder window.
 - One icon per app, with an indicator for running apps (brighter for the frontmost):
   a border, dots or tabs, in a color you choose. Apps whose windows are all hidden can
   be ghosted.
+- An icon **bounces while its app is launching**. Apps that aren't kept on the bar grow in when they
+  launch and shrink away when they quit, and the other icons slide over to make room.
 - **Click** an app to focus it. With one window, clicking the front window hides it and
   clicking again restores it. With several windows you get a menu of them.
-- **Right-click** an app for Quit (hold Option for Force Quit) and Keep in / Remove
-  from Dockbar.
+- **Right-click** an app for Quit (hold Option for Force Quit), Keep in / Remove from
+  Dockbar, and Move to Right Side / Move to Left Side.
+- **Right-hand group:** a second set of kept apps that sits next to the clock, for a
+  separate category of apps. It works just like the main group: drag an icon onto the
+  right end of the bar (or use Move to Right Side), drag within it to reorder, drag it back
+  or off the bar to move or remove it. A running app from this group also shows in the main
+  group while the drawer is folded.
+- **Drawer:** a double-chevron button at the left of the right-hand group folds the whole
+  group away with one click (animated). Folded, it becomes a tray button; click it for a menu of
+  everything in the drawer (running apps are checked), with Expand Drawer at the top.
+- **Centered icons:** a setting in Dockbar Settings > Icons centers the icons on the bar.
+  The menu button can stay at the left edge or travel with the icons.
 - **Drag** an app from Finder onto the bar to keep it: the other icons slide aside to
   make room. Drag a kept icon along the bar to reorder it (it follows the cursor and
   the others slide out of the way), or drag it off the bar to remove it.
-- A clock on the right with weekday, date and time options, plus a **light/dark mode
-  toggle** at the far right (sun in light mode, crescent moon in dark mode).
+- A clock on the right with weekday, date and time options. **Clicking the clock presses any
+  system keyboard shortcut you choose** in Settings > Clock (the list is read from System Settings >
+  Keyboard > Keyboard Shortcuts; the default is Show Notification Center).
+- A **Show Desktop button** between the right-hand group and the clock does the trackpad's Show Desktop
+  action (it can be turned off in the Clock tab).
+- A **light/dark mode toggle** at the far right (sun in light mode, crescent moon in dark mode).
 - **Right-click an empty part of the bar** for Dockbar Settings, which has tabs for the
   clock, appearance (automatic gray, or Liquid Glass matching the menu bar on macOS 26
-  and later, with clear and tint options, or a custom color), icons, and running-app
-  indicators.
+  and later, with clear and tint options, or a custom color), icons, running-app
+  indicators and window buttons, and the Apple menu.
 
 **Desktop Trash**
 
@@ -51,7 +72,7 @@ A Trash icon on the desktop that behaves like any desktop icon: single-click sel
 with a Finder-style highlight, double-click opens the Trash, drag it to place it, drop
 files on it to trash them. It shows empty and full icons. Right-click for Open or Empty
 Trash, which asks for confirmation first like Finder does. It appears on the main
-display only.
+display only. Settings > Icons can hide it and can add a Trash shortcut to the Apple menu.
 
 ## Install
 
@@ -138,6 +159,7 @@ runs), open Terminal with Spotlight (Cmd+Space) and run:
 - `pinned.json`: kept apps (seeded from your Dock the first time)
 - `settings.json`: everything in Dockbar Settings
 - `trash-position.json`: where you put the desktop Trash
+- `quick-access.json`, `favorite-apps.json`, `apple-logo.png`: the Apple menu lists and your custom logo
 - `parked.json`: windows currently hidden (see below), so they can always be restored
 - Dock backup files from `install --hide-dock`
 
@@ -166,6 +188,16 @@ runs), open Terminal with Spotlight (Cmd+Space) and run:
   space reservation.
 - The Restart, Shut Down, Log Out, Lock Screen and Force Quit menu items use system
   events and keyboard shortcuts; check they work on your macOS version.
+
+## Apple menu
+
+A shortcut menu under the Apple logo: your **quick-access folders and files** at the top, a divider,
+then your **favorite apps**. Both lists are edited in Dockbar Settings > Apple Menu with + and -,
+drag-and-drop from Finder and drag-to-reorder. A checkbox there makes a click on the real Apple logo
+open this menu (Option-click opens the real one), and the Icons tab can add a Trash shortcut to it. You can also drop a PNG on the Apple Menu tab to
+draw your own logo over the Apple logo (size adjustable). It is only a picture on top: clicks still go to the real logo.
+The first dockbar button keeps the system menu: About This Mac, System Settings, Applications,
+Force Quit, Sleep, Restart, Shut Down, Lock Screen and Log Out.
 
 ## License
 

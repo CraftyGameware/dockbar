@@ -299,7 +299,7 @@ final class DesktopTrash {
         view.onTrashed = { [weak self] in
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.update() }
         }
-        panel.orderFrontRegardless()
+        if settings.showTrash { panel.orderFrontRegardless() }
 
         Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in self?.update() }
         update()
@@ -336,6 +336,11 @@ final class DesktopTrash {
         let frame = NSRect(x: old.midX - size.width / 2, y: old.maxY - size.height,
                            width: size.width, height: size.height)
         panel.setFrame(frame, display: true)
+        if settings.showTrash {
+            if !panel.isVisible { panel.orderFrontRegardless() }
+        } else if panel.isVisible {
+            panel.orderOut(nil)
+        }
     }
 
     func update() {

@@ -12,6 +12,10 @@ struct Settings: Codable {
     var clockAMPM = true
     var clockSize = 13.0
     var clockHidden = false
+    var showDesktopButton = true       // a Show Desktop button next to the clock
+    var doubleClickFull = false        // double-clicking a title bar goes full screen
+    var greenFills = false             // the green button fills the screen; Option-click goes full screen
+    var clockAction = "163"          // system shortcut pressed by a click on the clock (its number, or "none")
     var glassClear = false             // clearer, more see-through Liquid Glass
     var glassTint = 0.0                // 0 = none
     var glassTintR = 0.5
@@ -40,6 +44,14 @@ struct Settings: Codable {
     var indicatorG = 0.5
     var indicatorB = 1.0
     var ghostHidden = true             // fade the icon of an app whose windows are all minimized
+    var centerIcons = false            // center the icons on the bar instead of starting at the left
+    var menuStaysLeft = true           // when centered: keep the menu button at the left edge
+    var rightCollapsed = false         // the right-hand group is folded into a single drawer button
+    var appleLogoSize = 16.0           // height of the custom Apple logo, in points
+    var appleLogoCover = true          // hide the original logo behind the custom one
+    var showTrash = true               // show the Trash icon on the desktop
+    var trashInMenu = false            // add a Trash shortcut to the Apple menu
+    var replaceAppleMenu = false       // a click on the real Apple logo opens dockbar's menu instead
     var trashIconSize = 64.0
     var trashTextSize = 12.0
 
@@ -67,6 +79,10 @@ struct Settings: Codable {
         clockAMPM = try c.decodeIfPresent(Bool.self, forKey: .clockAMPM) ?? d.clockAMPM
         clockSize = try c.decodeIfPresent(Double.self, forKey: .clockSize) ?? d.clockSize
         clockHidden = try c.decodeIfPresent(Bool.self, forKey: .clockHidden) ?? d.clockHidden
+        showDesktopButton = try c.decodeIfPresent(Bool.self, forKey: .showDesktopButton) ?? d.showDesktopButton
+        doubleClickFull = try c.decodeIfPresent(Bool.self, forKey: .doubleClickFull) ?? d.doubleClickFull
+        greenFills = try c.decodeIfPresent(Bool.self, forKey: .greenFills) ?? d.greenFills
+        clockAction = try c.decodeIfPresent(String.self, forKey: .clockAction) ?? d.clockAction
         glassClear = try c.decodeIfPresent(Bool.self, forKey: .glassClear) ?? d.glassClear
         glassTint = try c.decodeIfPresent(Double.self, forKey: .glassTint) ?? d.glassTint
         glassTintR = try c.decodeIfPresent(Double.self, forKey: .glassTintR) ?? d.glassTintR
@@ -92,11 +108,19 @@ struct Settings: Codable {
         iconSize = try c.decodeIfPresent(Double.self, forKey: .iconSize) ?? d.iconSize
         boxPadding = try c.decodeIfPresent(Double.self, forKey: .boxPadding) ?? d.boxPadding
         ghostHidden = try c.decodeIfPresent(Bool.self, forKey: .ghostHidden) ?? d.ghostHidden
+        centerIcons = try c.decodeIfPresent(Bool.self, forKey: .centerIcons) ?? d.centerIcons
+        menuStaysLeft = try c.decodeIfPresent(Bool.self, forKey: .menuStaysLeft) ?? d.menuStaysLeft
+        rightCollapsed = try c.decodeIfPresent(Bool.self, forKey: .rightCollapsed) ?? d.rightCollapsed
         menuText = try c.decodeIfPresent(String.self, forKey: .menuText) ?? d.menuText
         menuTextColor = try c.decodeIfPresent(String.self, forKey: .menuTextColor) ?? d.menuTextColor
         menuColorR = try c.decodeIfPresent(Double.self, forKey: .menuColorR) ?? d.menuColorR
         menuColorG = try c.decodeIfPresent(Double.self, forKey: .menuColorG) ?? d.menuColorG
         menuColorB = try c.decodeIfPresent(Double.self, forKey: .menuColorB) ?? d.menuColorB
+        showTrash = try c.decodeIfPresent(Bool.self, forKey: .showTrash) ?? d.showTrash
+        appleLogoSize = try c.decodeIfPresent(Double.self, forKey: .appleLogoSize) ?? d.appleLogoSize
+        appleLogoCover = try c.decodeIfPresent(Bool.self, forKey: .appleLogoCover) ?? d.appleLogoCover
+        trashInMenu = try c.decodeIfPresent(Bool.self, forKey: .trashInMenu) ?? d.trashInMenu
+        replaceAppleMenu = try c.decodeIfPresent(Bool.self, forKey: .replaceAppleMenu) ?? d.replaceAppleMenu
         trashIconSize = try c.decodeIfPresent(Double.self, forKey: .trashIconSize) ?? d.trashIconSize
         trashTextSize = try c.decodeIfPresent(Double.self, forKey: .trashTextSize) ?? d.trashTextSize
     }
@@ -136,6 +160,65 @@ struct Settings: Codable {
 
 var settings = Settings.load()
 
+/// An ordered list of paths: the quick-access folders and files, or the favorite apps, in the Apple menu. Kept separate from the look settings
+/// so "Reset All to Defaults" never wipes your list.
+final class QuickAccessStore {
+    private(set) var paths: [String] = []
+    private let fileURL: URL
+
+    init(fileName: String, seed: [String]) {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let dir = base.appendingPathComponent("dockbar")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        fileURL = dir.appendingPathComponent(fileName)
+        if let data = try? Data(contentsOf: fileURL),
+           let list = try? JSONDecoder().decode([String].self, from: data) {
+            paths = list
+        } else {
+            paths = seed.filter { FileManager.default.fileExists(atPath: $0) }
+            save()
+        }
+    }
+
+    /// Adds paths at `index` (past the end appends), skipping any already listed.
+    func insert(_ newPaths: [String], at index: Int) {
+        var fresh: [String] = []
+        for p in newPaths where !paths.contains(p) && !fresh.contains(p) { fresh.append(p) }
+        guard !fresh.isEmpty else { return }
+        paths.insert(contentsOf: fresh, at: max(0, min(index, paths.count)))
+        save()
+    }
+
+    func remove(rows: [Int]) {
+        for r in Set(rows).sorted(by: >) where r >= 0 && r < paths.count { paths.remove(at: r) }
+        save()
+    }
+
+    /// Moves the given rows so they land together at `index` (an insertion position in the current list).
+    func move(rows: [Int], to index: Int) {
+        let valid = Set(rows).filter { $0 >= 0 && $0 < paths.count }.sorted()
+        guard !valid.isEmpty else { return }
+        let moving = valid.map { paths[$0] }
+        var dest = index - valid.filter { $0 < index }.count
+        for r in valid.reversed() { paths.remove(at: r) }
+        dest = max(0, min(dest, paths.count))
+        paths.insert(contentsOf: moving, at: dest)
+        save()
+    }
+
+    private func save() {
+        if let data = try? JSONEncoder().encode(paths) {
+            try? data.write(to: fileURL, options: .atomic)
+        }
+    }
+}
+
+let quickAccessStore = QuickAccessStore(fileName: "quick-access.json", seed: {
+    let home = NSHomeDirectory()
+    return [home + "/Desktop", home + "/Documents", home + "/Downloads", "/Applications", home]
+}())
+let favoriteAppsStore = QuickAccessStore(fileName: "favorite-apps.json", seed: [])
+
 /// Background of the bar from the current settings.
 func barBackgroundColor() -> NSColor {
     let alpha = CGFloat(1 - settings.transparency)
@@ -159,4 +242,5 @@ func barAppearance() -> NSAppearance? {
 func applyAllSettings() {
     for bar in taskbars { bar.applySettings() }
     desktopTrash?.applySettings()
+    appleLogoOverlay?.update()
 }

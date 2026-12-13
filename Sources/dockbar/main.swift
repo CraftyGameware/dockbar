@@ -19,7 +19,7 @@ struct Options {
 
 var options = Options()
 let agentLabel = "dev.dockbar.agent"
-let version = "0.1.0"
+let version = "0.2.0"
 
 // MARK: - Small helpers
 
@@ -304,6 +304,161 @@ let systemWide = AXUIElementCreateSystemWide()
 var eventTap: CFMachPort?
 var pendingPress: PendingPress?
 
+/// A green-button press swallowed on mouse-down; acted on at mouse-up.
+struct PendingGreen {
+    let window: AXUIElement?
+    let option: Bool
+}
+var pendingGreen: PendingGreen?
+var pendingFull: AXUIElement?
+
+/// A double-click on a window's title bar (not on a button, tab or field in it): the window to send to full screen.
+func titleBarDoubleClick(at point: CGPoint) -> AXUIElement? {
+    var found: AXUIElement?
+    guard AXUIElementCopyElementAtPosition(systemWide, Float(point.x), Float(point.y), &found) == .success,
+          let hit = found else { return nil }
+    var pid: pid_t = 0
+    AXUIElementGetPid(hit, &pid)
+    if pid == getpid() { return nil }
+    let interactive: Set<String> = ["AXButton", "AXPopUpButton", "AXMenuButton", "AXTextField", "AXTextArea", "AXComboBox",
+                                    "AXCheckBox", "AXRadioButton", "AXSlider", "AXLink", "AXTab", "AXMenuItem",
+                                    "AXMenuBarItem", "AXScrollBar", "AXDisclosureTriangle", "AXSegmentedControl",
+                                    "AXColorWell", "AXIncrementor", "AXSearchField", "AXMenu"]
+    var window: AXUIElement?
+    var element: AXUIElement? = hit
+    var depth = 0
+    while let e = element, depth < 10 {
+        let role = axString(e, kAXRoleAttribute) ?? ""
+        if interactive.contains(role) { return nil }
+        if role == "AXWindow" { window = e; break }
+        if let ref = axAttr(e, kAXParentAttribute), CFGetTypeID(ref) == AXUIElementGetTypeID() {
+            element = (ref as! AXUIElement)
+        } else { element = nil }
+        depth += 1
+    }
+    guard let w = window, axString(w, kAXSubroleAttribute) == "AXStandardWindow",
+          (axAttr(w, "AXFullScreen") as? Bool) != true,
+          axAttr(w, "AXFullScreenButton") != nil,
+          let frame = axFrame(w) else { return nil }
+    // The title bar band: as tall as twice the distance from the top to the middle of the close button.
+    var band: CGFloat = 28
+    if let ref = axAttr(w, kAXCloseButtonAttribute), CFGetTypeID(ref) == AXUIElementGetTypeID(),
+       let close = axFrame(ref as! AXUIElement) {
+        band = max(24, 2 * (close.midY - frame.minY))
+    }
+    guard point.x >= frame.minX, point.x <= frame.maxX, point.y >= frame.minY, point.y <= frame.minY + band else { return nil }
+    return w
+}
+
+/// The window's frame from before "fill" last resized it, so a second click can put it back.
+var fillRestore: [Int: CGRect] = [:]
+var fillActual: [Int: CGRect] = [:]
+
+func greenButtonPress(at point: CGPoint, option: Bool) -> PendingGreen? {
+    var found: AXUIElement?
+    guard AXUIElementCopyElementAtPosition(systemWide, Float(point.x), Float(point.y), &found) == .success,
+          let button = found else { return nil }
+    let subrole = axString(button, kAXSubroleAttribute)
+    if axString(button, kAXRoleAttribute) == "AXButton" {
+    }
+    guard subrole == kAXZoomButtonSubrole || subrole == "AXFullScreenButton" else { return nil }
+    if let enabled = axAttr(button, kAXEnabledAttribute) as? Bool, !enabled { return nil }
+    var pid: pid_t = 0
+    AXUIElementGetPid(button, &pid)
+    if pid == getpid() { return nil }
+    var window: AXUIElement?
+    if let ref = axAttr(button, kAXWindowAttribute), CFGetTypeID(ref) == AXUIElementGetTypeID() {
+        window = (ref as! AXUIElement)
+    }
+    // In full screen the button leaves it; that is left to the system.
+    if let w = window, (axAttr(w, "AXFullScreen") as? Bool) == true { return nil }
+    return PendingGreen(window: window, option: option)
+}
+
+private func setAXFrame(_ window: AXUIElement, _ rect: CGRect) {
+    var size = rect.size
+    var origin = rect.origin
+    guard let sizeValue = AXValueCreate(.cgSize, &size), let originValue = AXValueCreate(.cgPoint, &origin) else { return }
+    AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, sizeValue)
+    AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, originValue)
+    AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, sizeValue)   // some apps clamp the first size
+}
+
+private var fillAnimating = false
+
+/// Moves and resizes a window from one frame to another over a short ease-in-out, like the system's own fill.
+/// Falls back to an instant change when animations are off.
+private func moveWindow(_ window: AXUIElement, from: CGRect, to: CGRect) {
+    guard options.animate, options.duration > 0 else {
+        setAXFrame(window, to)
+        return
+    }
+    AXUIElementSetMessagingTimeout(window, 0.3)      // a slow app must not stall the bar
+    fillAnimating = true
+    let duration = 0.35                               // close to the system's own fill
+    // The accessibility calls block while the other app resizes, so run them off the main thread
+    // and base each frame on the clock, not on a tick count: it stays on time however slow the app is.
+    DispatchQueue.global(qos: .userInteractive).async {
+        let started = Date()
+        while true {
+            let t = min(1, Date().timeIntervalSince(started) / duration)
+            if t >= 1 { break }
+            let eased = t < 0.5 ? 4 * t * t * t : 1 - pow(-2 * t + 2, 3) / 2
+            func mix(_ a: CGFloat, _ b: CGFloat) -> CGFloat { return a + (b - a) * CGFloat(eased) }
+            var size = CGSize(width: mix(from.width, to.width), height: mix(from.height, to.height))
+            var origin = CGPoint(x: mix(from.minX, to.minX), y: mix(from.minY, to.minY))
+            if let sizeValue = AXValueCreate(.cgSize, &size), let originValue = AXValueCreate(.cgPoint, &origin) {
+                AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, sizeValue)
+                AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, originValue)
+            }
+            Thread.sleep(forTimeInterval: 0.004)
+        }
+        setAXFrame(window, to)
+        DispatchQueue.main.async { fillAnimating = false }
+    }
+}
+
+/// Resizes the window to fill the screen it is on (below the menu bar, above dockbar): not full screen mode.
+/// Doing it again puts the window back.
+func fillWindow(_ window: AXUIElement) {
+    guard !fillAnimating, let frame = axFrame(window) else { return }
+    let middle = CGPoint(x: frame.midX, y: frame.midY)
+    guard let screen = NSScreen.screens.first(where: { cgRect(fromAppKit: $0.frame).contains(middle) })
+            ?? NSScreen.screens.first else { return }
+    var area = screen.visibleFrame
+    let floor = screen.frame.minY + barHeight
+    if area.minY < floor { area = NSRect(x: area.minX, y: floor, width: area.width, height: area.maxY - floor) }
+    let fill = cgRect(fromAppKit: area)
+    let key = Int(CFHash(window))
+    func near(_ a: CGRect, _ b: CGRect, _ tol: CGFloat) -> Bool {
+        return abs(a.minX - b.minX) < tol && abs(a.minY - b.minY) < tol
+            && abs(a.width - b.width) < tol && abs(a.height - b.height) < tol
+    }
+    // Filled by us and not touched since (the app may have rounded the size): go back to what it was.
+    if let old = fillRestore[key], let was = fillActual[key], near(frame, was, 16) {
+        fillRestore[key] = nil
+        fillActual[key] = nil
+        moveWindow(window, from: frame, to: old)
+        return
+    }
+    if near(frame, fill, 4) { return }     // already fills the screen some other way: nothing to go back to
+    fillRestore[key] = frame
+    fillActual[key] = nil
+    moveWindow(window, from: frame, to: fill)
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+        if let end = axFrame(window) { fillActual[key] = end }
+    }
+}
+
+func handleGreen(_ press: PendingGreen) {
+    guard let window = press.window else { return }
+    if press.option {
+        AXUIElementSetAttributeValue(window, "AXFullScreen" as CFString, kCFBooleanTrue)   // true full screen
+    } else {
+        fillWindow(window)
+    }
+}
+
 func minimizeButtonPress(at point: CGPoint) -> PendingPress? {
     var found: AXUIElement?
     guard AXUIElementCopyElementAtPosition(systemWide, Float(point.x), Float(point.y), &found) == .success,
@@ -328,6 +483,42 @@ var tapDragLocation: CGPoint?
 /// While an icon is being dragged, called for every mouse movement (AppKit coordinates) so it follows smoothly.
 var tapDragHook: ((NSPoint) -> Void)?
 
+/// A press on the Apple logo, swallowed on mouse-down; dockbar's menu opens on mouse-up.
+/// Holds the logo's highlight rectangle in AppKit screen coordinates.
+var pendingAppleMenu: NSRect?
+
+/// Width of the Apple logo's hit area, from the front app's menu bar (nil if it can't be read).
+func appleLogoWidth() -> CGFloat? {
+    guard let front = NSWorkspace.shared.frontmostApplication else { return nil }
+    let app = AXUIElementCreateApplication(front.processIdentifier)
+    AXUIElementSetMessagingTimeout(app, 0.1)
+    var bar: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(app, kAXMenuBarAttribute as CFString, &bar) == .success,
+          let barRef = bar else { return nil }
+    var kids: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(unsafeBitCast(barRef, to: AXUIElement.self),
+                                        kAXChildrenAttribute as CFString, &kids) == .success,
+          let list = kids as? [AXUIElement], let first = list.first,
+          let frame = axFrame(first) else { return nil }
+    let width = frame.maxX
+    return (width > 20 && width < 80) ? width : nil
+}
+
+/// If this point (CG coordinates) is on the Apple logo of a visible menu bar, the logo's highlight rectangle.
+func appleLogoMenuPoint(for p: CGPoint) -> NSRect? {
+    let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
+    for screen in NSScreen.screens {
+        let f = screen.frame
+        let cg = CGRect(x: f.minX, y: primaryHeight - f.maxY, width: f.width, height: f.height)
+        guard cg.contains(p) else { continue }
+        let barHeight = f.maxY - screen.visibleFrame.maxY     // 0 while the menu bar is hidden
+        guard barHeight > 4, p.y - cg.minY < barHeight, p.x - cg.minX < 80 else { return nil }
+        guard p.x - cg.minX < (appleLogoWidth() ?? 38) else { return nil }
+        return NSRect(x: f.minX + 6, y: f.maxY - barHeight + 3, width: 42, height: barHeight - 6)
+    }
+    return nil
+}
+
 let tapCallback: CGEventTapCallBack = { _, type, event, _ in
     // Safety: never touch events if the permission is gone; the watchdog removes the tap.
     guard AXIsProcessTrusted() else { return Unmanaged.passUnretained(event) }
@@ -346,8 +537,22 @@ let tapCallback: CGEventTapCallBack = { _, type, event, _ in
         return Unmanaged.passUnretained(event)
 
     case .leftMouseDown:
+        if settings.greenFills,
+           let press = greenButtonPress(at: event.location, option: event.flags.contains(.maskAlternate)) {
+            pendingGreen = press
+            return nil // swallow the press; the action happens on release
+        }
         // Option-click keeps the normal minimize behavior.
         if event.flags.contains(.maskAlternate) { return Unmanaged.passUnretained(event) }
+        if settings.doubleClickFull, event.getIntegerValueField(.mouseEventClickState) == 2,
+           let window = titleBarDoubleClick(at: event.location) {
+            pendingFull = window
+            return nil // swallow the second press so the system's own title bar action doesn't run
+        }
+        if settings.replaceAppleMenu, let at = appleLogoMenuPoint(for: event.location) {
+            pendingAppleMenu = at
+            return nil // swallow the press; the menu opens on release
+        }
         if let press = minimizeButtonPress(at: event.location) {
             pendingPress = press
             return nil // swallow the press; the action happens on release
@@ -356,6 +561,21 @@ let tapCallback: CGEventTapCallBack = { _, type, event, _ in
 
     case .leftMouseUp:
         if reserver != nil { DispatchQueue.main.async { reserver?.enforceSoon() } }
+        if let green = pendingGreen {
+            pendingGreen = nil
+            DispatchQueue.main.async { handleGreen(green) }
+            return nil
+        }
+        if let window = pendingFull {
+            pendingFull = nil
+            DispatchQueue.main.async { AXUIElementSetAttributeValue(window, "AXFullScreen" as CFString, kCFBooleanTrue) }
+            return nil
+        }
+        if let at = pendingAppleMenu {
+            pendingAppleMenu = nil
+            DispatchQueue.main.async { taskbars.first?.popUpAppleMenu(pill: at) }
+            return nil
+        }
         if let press = pendingPress {
             pendingPress = nil
             DispatchQueue.main.async { hideApp(press) }
@@ -375,6 +595,9 @@ func removeTap() {
     }
     eventTap = nil
     pendingPress = nil
+    pendingAppleMenu = nil
+    pendingGreen = nil
+    pendingFull = nil
 }
 
 func installTap() -> Bool {
@@ -405,6 +628,7 @@ func runAgent() {
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
                                                object: nil, queue: .main) { _ in syncBars() }
         desktopTrash = DesktopTrash()
+        appleLogoOverlay = AppleLogoOverlay()
         if options.reserveSpace {
             reserver = SpaceReserver()
             reserver?.start()
